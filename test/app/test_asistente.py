@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import socket
 import sys
 import threading
@@ -129,6 +130,46 @@ def test_generar_cae_a_la_plantilla(falla):
     assert informe.cifras_no_verificadas(t, resumen_de_ejemplo()) == []      # la plantilla no inventa
 
 
+def test_gemini_saturado_pasa_a_gemma():
+    pedidos = []
+
+    def pedir(proveedor, *_):
+        pedidos.append(proveedor)
+        if proveedor == "gemini":
+            raise llm.ErrorLLM("el servicio está saturado", saturado=True)
+        return json.dumps(BUENA)
+
+    i = informe.generar(resumen_de_ejemplo(), "gemini", pedir)
+    assert pedidos == ["gemini", "gemma"] and i["con_ia"] and i["proveedor"] == "gemma" and i["proveedor_pedido"] == "gemini"
+    assert i["modelo"] == llm.modelo("gemma") and "saturado" in i["nota_proveedor"] and "Gemma" in i["nota_proveedor"]
+    from asistente import pdf
+    assert pdf.construir(i)[:5] == b"%PDF-"
+
+
+def test_respaldo_solo_por_saturacion_y_si_falla_sale_la_plantilla():
+    pedidos = []
+
+    def clave_mala(proveedor, *_):
+        pedidos.append(proveedor)
+        raise llm.ErrorLLM("clave inválida (HTTP 401)")
+
+    i = informe.generar(resumen_de_ejemplo(), "gemini", clave_mala)
+    assert pedidos == ["gemini"] and not i["con_ia"]                       # una clave mala no se arregla con el respaldo
+
+    def todo_saturado(proveedor, *_):
+        pedidos.append(proveedor)
+        raise llm.ErrorLLM(f"{proveedor} saturado", saturado=True)
+
+    pedidos.clear()
+    i = informe.generar(resumen_de_ejemplo(), "gemini", todo_saturado)
+    assert pedidos == ["gemini", "gemma"] and not i["con_ia"]
+    assert "gemini saturado" in i["motivo_sin_ia"] and "También falló el respaldo" in i["motivo_sin_ia"]
+
+    pedidos.clear()
+    informe.generar(resumen_de_ejemplo(), "groq", todo_saturado)           # Groq no tiene respaldo
+    assert pedidos == ["groq"]
+
+
 def test_sin_clave_no_hay_llamada(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(llm, "ARCHIVO_CLAVES", tmp_path / "no_existe.env")
@@ -147,6 +188,59 @@ def test_claves_del_archivo_local_y_nunca_a_la_pantalla(monkeypatch, tmp_path):
     assert d["groq"]["con_clave"] and not d["gemini"]["con_clave"] and d["groq"]["modelo"] == "otro-modelo"
     assert llm.predeterminado() == "groq"
     assert "clave-de-prueba" not in json.dumps(llm.disponibles())
+
+
+class _Respuesta:
+    def __init__(self, codigo, cuerpo):
+        self.status_code, self._cuerpo = codigo, cuerpo
+
+    def json(self):
+        return self._cuerpo
+
+
+def _con_respuestas(monkeypatch, respuestas):
+    """Reemplaza `requests.post` por una lista de respuestas y saca las esperas entre intentos."""
+    import requests
+    hechos = []
+    monkeypatch.setenv("GEMINI_API_KEY", "clave-de-prueba")
+    monkeypatch.setattr(llm, "PAUSAS_S", (0.0, 0.0))
+    monkeypatch.setattr(requests, "post", lambda url, **k: (hechos.append(url), respuestas.pop(0))[1])
+    return hechos
+
+
+def test_reintenta_si_el_servicio_esta_saturado(monkeypatch):
+    buena = _Respuesta(200, {"candidates": [{"content": {"parts": [{"text": "pensando", "thought": True}, {"text": "{}"}]}}]})
+    hechos = _con_respuestas(monkeypatch, [_Respuesta(503, {"error": {"message": "high demand"}}), buena])
+    assert llm.pedir("gemini", "s", "u") == "{}" and len(hechos) == 2
+    assert "gemini-flash-latest:generateContent" in hechos[0] and "clave-de-prueba" not in hechos[0]
+
+
+def test_saturado_tres_veces_da_un_motivo_claro(monkeypatch):
+    hechos = _con_respuestas(monkeypatch, [_Respuesta(503, {})] * 3)
+    with pytest.raises(llm.ErrorLLM, match="saturado.*No es un problema de la clave"):
+        llm.pedir("gemini", "s", "u")
+    assert len(hechos) == 3
+
+
+def test_clave_invalida_no_se_reintenta(monkeypatch):
+    hechos = _con_respuestas(monkeypatch, [_Respuesta(401, {"error": {"message": "API key not valid"}})])
+    with pytest.raises(llm.ErrorLLM, match="clave inválida"):
+        llm.pedir("gemini", "s", "u")
+    assert len(hechos) == 1
+
+
+# ---------------------------------------------------------------------- PDF
+def test_pdf_con_ia_y_plantilla():
+    from asistente import pdf
+    largo = BUENA | {"evolucion": "El viento rotó al N y el fuego creció de forma sostenida. " * 60,
+                     "recomendaciones": ["Se sugiere $ revisar _los_ accesos {y} los caminos."] * 30}
+    con_ia = informe.generar(resumen_de_ejemplo(), "gemini", lambda *_: json.dumps(largo)) | {"corrida": "prueba"}
+    assert con_ia["datos"]["serie"] == [[0, 0.0], [1, 12.5], [2, 50.0], [3, 120.0]] and con_ia["datos"]["motor"] == "v4.0"
+    crudo = pdf.construir(con_ia)
+    assert crudo[:5] == b"%PDF-" and len(re.findall(rb"/Type\s*/Page\b", crudo)) >= 2          # varias hojas
+    sin_ia = informe.generar(resumen_de_ejemplo(), "gemini", lambda *_: "nada")
+    assert pdf.construir(sin_ia)[:5] == b"%PDF-"
+    assert pdf.construir({"informe": {"resumen": "viejo, sin datos"}})[:5] == b"%PDF-"      # un informe.json anterior
 
 
 # ---------------------------------------------------------------------- servidor
@@ -216,6 +310,7 @@ def test_servidor_informe_de_punta_a_punta(servidor):
     id_ = servidor.simulada(horas=4, s_por_hora=0.02)
     servidor.esperar_fin(id_)
     assert servidor.pedir(f"/api/corridas/{id_}/informe")[0] == 404
+    assert servidor.pedir(f"/api/corridas/{id_}/informe.pdf")[0] == 404
     assert servidor.pedir(f"/api/corridas/{id_}")[1]["tiene_informe"] is False
     assert servidor.pedir(f"/api/corridas/{id_}/informe", {"proveedor": "inventado"})[0] == 422
 
@@ -232,12 +327,27 @@ def test_servidor_informe_de_punta_a_punta(servidor):
     assert servidor.pedir(f"/api/corridas/{id_}")[1]["tiene_informe"] is True
 
     codigo, crudo = servidor.pedir(f"/api/corridas/{id_}/exportar")
-    assert codigo == 200 and f"{id_}/informe.json" in zipfile.ZipFile(io.BytesIO(crudo)).namelist()
+    nombres = zipfile.ZipFile(io.BytesIO(crudo)).namelist()
+    assert codigo == 200 and f"{id_}/informe.json" in nombres and f"{id_}/informe.pdf" in nombres
 
-    RESPUESTAS[:] = [llm.ErrorLLM("se agotó la cuota")]   # generar de nuevo sin servicio: plantilla, y reemplaza al anterior
+    codigo, crudo = servidor.pedir(f"/api/corridas/{id_}/informe.pdf")
+    assert codigo == 200 and crudo[:5] == b"%PDF-" and len(crudo) > 5000
+
+    RESPUESTAS[:] = [llm.ErrorLLM("se agotó la cuota")]   # generar de nuevo sin servicio: se conserva el informe con IA
     codigo, i = servidor.pedir(f"/api/corridas/{id_}/informe", {})
-    assert codigo == 200 and not i["con_ia"] and i["motivo_sin_ia"] == "se agotó la cuota"
-    assert servidor.pedir(f"/api/corridas/{id_}/informe")[1]["con_ia"] is False
+    assert codigo == 200 and i["con_ia"] and i["conservado"] and i["motivo_sin_ia"] == "se agotó la cuota"
+    assert servidor.pedir(f"/api/corridas/{id_}/informe")[1] == guardado
+
+
+def test_servidor_sin_servicio_sale_la_plantilla(servidor):
+    id_ = servidor.simulada(horas=3, s_por_hora=0.02)
+    servidor.esperar_fin(id_)
+    RESPUESTAS[:] = [llm.ErrorLLM("no se pudo conectar"), llm.ErrorLLM("sigue sin conexión")]
+    codigo, i = servidor.pedir(f"/api/corridas/{id_}/informe", {})
+    assert codigo == 200 and not i["con_ia"] and i["motivo_sin_ia"] == "no se pudo conectar" and "conservado" not in i
+    codigo, i = servidor.pedir(f"/api/corridas/{id_}/informe", {})          # una plantilla sí se reemplaza por otra
+    assert codigo == 200 and i["motivo_sin_ia"] == "sigue sin conexión"
+    assert servidor.pedir(f"/api/corridas/{id_}/informe.pdf")[1][:5] == b"%PDF-"
 
 
 def test_servidor_no_informa_una_corrida_en_marcha(servidor):

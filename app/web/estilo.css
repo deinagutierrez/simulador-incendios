@@ -212,9 +212,4 @@ img.linea-combate { image-rendering: pixelated; image-rendering: crisp-edges; fi
 .informe-ia .controles { display: flex; flex-wrap: wrap; gap: .375rem; align-items: center; }
 .informe-ia .controles .btn { flex: none; }
 .informe-ia .controles select { flex: 1 1 11rem; min-width: 0; font-size: .8rem; }
-.informe-ia .cuerpo { margin: .5rem 0 0; font-size: .8rem; }
-.informe-ia .cuerpo summary { font-weight: 600; cursor: pointer; }
-.informe-ia .cuerpo summary .badge { font-weight: 500; }
-.informe-ia .cuerpo h4 { font-size: .8rem; font-weight: 600; margin: .5rem 0 .125rem; }
-.informe-ia .cuerpo p { margin: .375rem 0 0; }
-.informe-ia .cuerpo ul { margin: 0; padding-left: 1.1rem; }
+.informe-ia .listo { display: flex; gap: .625rem; align-items: center; margin-top: .5rem; }

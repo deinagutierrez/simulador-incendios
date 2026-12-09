@@ -3,6 +3,8 @@
 `generar(resumen, proveedor)` devuelve siempre un informe: si el modelo no está disponible o contesta algo que no se puede
 usar, sale el de la plantilla (armado por código con el mismo resumen) y se anota el motivo. Las cifras que cita el modelo se
 comparan con las del resumen; las que no aparecen ahí se listan en `cifras_no_verificadas` para que la pantalla las avise.
+Si el proveedor elegido está saturado y tiene respaldo (`llm.RESPALDO`: Gemini Flash → Gemma), se prueba el respaldo antes
+de caer a la plantilla, y el informe lo dice en `nota_proveedor`.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from . import resumen as mod_resumen
 
 FORMATO = "incendios_sl.informe/1.0"
 ARCHIVO = "informe.json"
+ARCHIVO_PDF = "informe.pdf"
 NIVELES = ("bajo", "moderado", "alto", "extremo")
 LEYENDA = ("Apoyo a la decisión sobre una simulación con error conocido (coincidencia con incendios reales de 0,36 a 0,48 "
            "de IoU). No reemplaza el criterio del jefe de operaciones ni la observación en el terreno.")
@@ -191,13 +194,30 @@ def generar(resumen: dict, proveedor: str | None = None, pedir=None) -> dict:
     proveedor = proveedor or llm.predeterminado()
     pedir = pedir or llm.pedir
     salida = {"formato": FORMATO, "generado_utc": _ahora(), "leyenda": LEYENDA,
-              "advertencias": list(resumen.get("advertencias") or [])}
+              "advertencias": list(resumen.get("advertencias") or []),
+              # lo que el PDF muestra de la corrida: la ficha y la serie de superficie del gráfico
+              "datos": {k: resumen.get(k) for k in ("motor", "evento", "t_inicio_utc", "horas_simuladas", "superficie_final_ha")}
+                       | {"serie": [[f["h"], f.get("ha")] for f in resumen.get("horas") or []]}}
+    pedido, nota = proveedor, None
     try:
-        cuerpo = leer(pedir(proveedor, SISTEMA, mensaje(resumen)))
+        try:
+            cuerpo = leer(pedir(proveedor, SISTEMA, mensaje(resumen)))
+        except llm.ErrorLLM as e:
+            respaldo = llm.RESPALDO.get(proveedor)
+            if not (e.saturado and respaldo):
+                raise
+            # el servicio elegido está saturado: una oportunidad con el de respaldo antes de caer a la plantilla
+            try:
+                cuerpo = leer(pedir(respaldo, SISTEMA, mensaje(resumen)))
+            except (llm.ErrorLLM, ValueError) as e2:
+                raise llm.ErrorLLM(f"{e}. También falló el respaldo ({llm.PROVEEDORES[respaldo]['nombre']}): {e2}")
+            proveedor = respaldo
+            nota = (f"{llm.PROVEEDORES[pedido]['nombre']} estaba saturado; lo escribió el modelo de respaldo, "
+                    f"{llm.PROVEEDORES[respaldo]['nombre']}.")
     except (llm.ErrorLLM, ValueError) as e:
         return salida | {"con_ia": False, "proveedor": None, "modelo": None, "motivo_sin_ia": str(e),
                          "informe": plantilla(resumen), "cifras_no_verificadas": []}
     nombre = llm.PROVEEDORES.get(proveedor, {}).get("nombre", proveedor)
-    return salida | {"con_ia": True, "proveedor": proveedor, "proveedor_nombre": nombre,
+    return salida | {"con_ia": True, "proveedor_pedido": pedido, "nota_proveedor": nota, "proveedor": proveedor, "proveedor_nombre": nombre,
                      "modelo": llm.modelo(proveedor) if proveedor in llm.PROVEEDORES else None, "motivo_sin_ia": None,
                      "informe": cuerpo, "cifras_no_verificadas": cifras_no_verificadas(cuerpo, resumen)}

@@ -2,8 +2,11 @@
 
 Al terminar una simulación, cada tarjeta muestra el botón **«Generar informe»**. El programa arma un resumen de la corrida
 con cifras calculadas por código y hace **una sola llamada** a un modelo de lenguaje, que lo interpreta: resumen, evolución,
-momentos críticos, factores, nivel de riesgo y recomendaciones. El informe queda en `informe.json`, dentro de la carpeta de la
-corrida, y se incluye en el zip de resultados.
+momentos críticos, factores, nivel de riesgo y recomendaciones.
+
+El informe se entrega como **PDF**: se descarga apenas está listo y la tarjeta deja los enlaces «Abrir el informe (PDF)» y
+«Descargar» para volver a verlo. No se muestra dentro de la pantalla. El contenido queda en `informe.json`, dentro de la
+carpeta de la corrida, y el zip de resultados lleva los dos (`informe.json` e `informe.pdf`).
 
 Es **opcional**. Sin clave, sin internet o si el servicio falla, sale un informe plantilla armado por el programa, marcado
 «sin IA». Es apoyo a la decisión sobre una simulación con error conocido: no reemplaza el criterio del jefe de operaciones.
@@ -15,6 +18,9 @@ Es **opcional**. Sin clave, sin internet o si el servicio falla, sale un informe
 | Gemini Flash (predeterminado) | `gemini-flash-latest` | `GEMINI_API_KEY` | `ASISTENTE_MODELO_GEMINI` |
 | Gemma | `gemma-4-31b-it` | `GEMINI_API_KEY` (la misma) | `ASISTENTE_MODELO_GEMMA` |
 | Groq | `openai/gpt-oss-120b` | `GROQ_API_KEY` | `ASISTENTE_MODELO_GROQ` |
+
+Si Gemini Flash está saturado (pasa seguido en el plan gratuito), el programa reintenta y, si sigue igual, **pasa solo a
+Gemma**, que usa la misma clave; el informe aclara qué modelo lo escribió. Recién si también falla Gemma sale la plantilla.
 
 El proveedor se elige en la lista que está junto al botón. El predeterminado se cambia con `ASISTENTE_PROVEEDOR`
 (`gemini`, `gemma` o `groq`). Los nombres de los modelos se revisaron el 2026-12-09; los proveedores los retiran cada tanto,
@@ -46,5 +52,5 @@ servicio: si eso no es aceptable, no cargar la clave (queda la plantilla sin IA)
 
 ## Validación
 
-Las cifras que cita el informe se comparan con las del resumen. Las que no aparecen ahí (ni redondeadas) se listan en la
-tarjeta como «cifras sin verificar». Es un aviso, no una garantía: conviene contrastar el informe con la tabla y el mapa.
+Las cifras que cita el informe se comparan con las del resumen. Las que no aparecen ahí (ni redondeadas) se listan en el
+PDF como «cifras sin verificar», y la tarjeta avisa cuántas son. Es un aviso, no una garantía: conviene contrastar el informe con la tabla y el mapa.

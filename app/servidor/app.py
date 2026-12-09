@@ -33,8 +33,11 @@
                                                   predeterminado; nunca devuelve las claves
     POST /api/corridas/<id>/informe               {proveedor?}: genera el informe de la corrida terminada con una llamada
                                                   al modelo de lenguaje (o con la plantilla sin IA si no se puede) y lo
-                                                  guarda en informe.json; 409 si la corrida sigue en marcha o no simuló nada
+                                                  guarda en informe.json; si el modelo falla y ya había un informe con IA,
+                                                  lo conserva y lo devuelve con `conservado` y el motivo; 409 si la corrida sigue en marcha o no simuló nada
     GET  /api/corridas/<id>/informe               el informe guardado; 404 si todavía no se generó
+    GET  /api/corridas/<id>/informe.pdf           el informe guardado, como PDF (lo que abre la pantalla); con
+                                                  ?descargar=1, como archivo adjunto; 404 si todavía no se generó
     GET  /api/comparacion?a=<id>&b=<id>&hora=N    coincidencia entre dos huellas (superficies, envolvente, IoU)
     GET  /api/capas?evento=<id>                   capas de fondo disponibles, con su leyenda
     GET  /api/capas/<capa>.png?evento=<id>        capa ráster lista para superponer en un mapa web
@@ -116,6 +119,7 @@ from datos import meteo as d_meteo
 # app/asistente: informe de la corrida con un modelo de lenguaje (opcional; no carga ningún motor)
 from asistente import informe as a_informe
 from asistente import llm as a_llm
+from asistente import pdf as a_pdf
 from asistente import resumen as a_resumen
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -711,6 +715,9 @@ def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = Fa
                         figuras += f["features"]
                 z.writestr(f"{id_}/perimetros_por_hora.geojson", json.dumps({"type": "FeatureCollection", "features": figuras}))
             z.writestr(f"{id_}/cortafuegos.geojson", json.dumps(_cortafuegos_geojson(c), ensure_ascii=False))
+            informe = _informe_de(c)
+            if informe is not None:
+                z.writestr(f"{id_}/{a_informe.ARCHIVO_PDF}", a_pdf.construir(informe))
             descargas = _descargas_geojson(c)
             if descargas["features"]:
                 z.writestr(f"{id_}/descargas.geojson", json.dumps(descargas, ensure_ascii=False))
@@ -736,6 +743,21 @@ def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = Fa
         except (OSError, json.JSONDecodeError):
             raise HTTPException(404, "esta corrida todavía no tiene informe")
 
+    def _informe_de(c) -> dict | None:
+        try:
+            return json.loads((c.carpeta / a_informe.ARCHIVO).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    @app.get("/api/corridas/{id_}/informe.pdf")
+    def informe_pdf(id_: str, descargar: bool = False):
+        informe = _informe_de(gestor.obtener(id_))
+        if informe is None:
+            raise HTTPException(404, "esta corrida todavía no tiene informe")
+        modo = "attachment" if descargar else "inline"
+        return Response(a_pdf.construir(informe), media_type="application/pdf",
+                        headers={"Content-Disposition": f'{modo}; filename="informe_{id_}.pdf"', "Cache-Control": "no-store"})
+
     @app.post("/api/corridas/{id_}/informe")
     def generar_informe(id_: str, pedido: PedidoInforme | None = None):
         """Una sola llamada al modelo de lenguaje, con la corrida ya terminada. Siempre devuelve un informe: si el modelo
@@ -758,6 +780,10 @@ def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = Fa
         try:
             informe = a_informe.generar(resumen, proveedor, pedir_llm)
             informe["corrida"] = id_
+            previo = _informe_de(c)
+            if not informe["con_ia"] and previo and previo.get("con_ia"):
+                # el modelo falló esta vez: no se pisa un informe con IA con la plantilla
+                return previo | {"conservado": True, "motivo_sin_ia": informe["motivo_sin_ia"]}
             escribir_json(c.carpeta / a_informe.ARCHIVO, informe)
         finally:
             informes_en_curso.discard(id_)

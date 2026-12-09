@@ -683,9 +683,8 @@ function pintarTarjetas() {
   }).join("");
 }
 
-// ---------------------------------------------------------------- informe con IA (app/asistente): una llamada, al terminar
-const RIESGOS = {bajo: "text-bg-success", moderado: "text-bg-warning", alto: "text-bg-danger", extremo: "text-bg-dark"};
-
+// ---------------------------------------------------------------- informe con IA (app/asistente): una llamada, al terminar.
+// El informe no se muestra en la pantalla: es un PDF que se descarga al generarlo y se puede volver a abrir desde la tarjeta.
 function htmlInforme(c) {
   if (!c.horas.length) return "";
   const a = S.asistente, prov = a?.proveedores || [], elegido = prov.find(p => p.id === S.proveedorInforme);
@@ -696,17 +695,14 @@ function htmlInforme(c) {
   if (elegido && !elegido.con_clave) h += `<p class="linea">Falta la clave ${esc(elegido.variable_clave)}: el informe saldrá de la plantilla, sin IA.</p>`;
   else if (!c.informe && !c.generandoInforme) h += `<p class="linea">Envía las cifras de la simulación a un servicio externo${elegido ? ` (${esc(elegido.modelo)})` : ""}.</p>`;
   if (c.errorInforme) h += `<div class="alert alert-danger aviso">${esc(c.errorInforme)}</div>`;
-  const inf = c.informe, t = inf?.informe;
-  if (t) {
-    const lista = (titulo, items) => items?.length ? `<h4>${titulo}</h4><ul>${items.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
-    h += `<details class="cuerpo" open><summary>Informe de la simulación <span class="badge ${inf.con_ia ? "text-bg-secondary" : "text-bg-light border"}">${inf.con_ia ? esc(inf.proveedor_nombre || inf.proveedor) : "sin IA"}</span>` +
-         (t.nivel_riesgo ? ` <span class="badge ${RIESGOS[t.nivel_riesgo] || "text-bg-secondary"}">riesgo ${esc(t.nivel_riesgo)}</span>` : "") + "</summary>";
+  const inf = c.informe;
+  if (inf) {
+    const pdf = `/api/corridas/${encodeURIComponent(c.id)}/informe.pdf`;
+    if (inf.conservado) h += `<div class="alert alert-warning aviso"><b>No se pudo generar de nuevo; queda el informe anterior.</b>${esc(inf.motivo_sin_ia || "")}</div>`;
     if (!inf.con_ia) h += `<div class="alert alert-warning aviso"><b>Informe plantilla, sin IA.</b>${esc(inf.motivo_sin_ia || "No se pudo usar el modelo de lenguaje.")}</div>`;
-    h += `<p>${esc(t.resumen)}</p>` + (t.evolucion ? `<h4>Evolución</h4><p>${esc(t.evolucion)}</p>` : "");
-    h += lista("Momentos críticos", t.momentos_criticos) + lista("Factores", t.factores) + lista(inf.con_ia ? "Recomendaciones (sugerencias)" : "Nota", t.recomendaciones) + lista("Dudas y datos faltantes", (t.dudas || []).map(limpiar).filter(Boolean));
-    if (inf.cifras_no_verificadas?.length) h += `<div class="alert alert-warning aviso"><b>Cifras sin verificar.</b>El informe cita números que no están en los datos de la simulación: ${inf.cifras_no_verificadas.map(esc).join("; ")}. Contrastalos con la tabla.</div>`;
-    h += `<p class="linea">${esc(inf.leyenda)}</p>`;
-    h += `<p class="linea">${inf.con_ia ? `Escrito por ${esc(inf.modelo)}` : "Armado por el programa"} el ${aLocal(inf.generado_utc).texto}. Se incluye en el zip de resultados.</p></details>`;
+    h += `<p class="linea listo"><a class="btn btn-sm btn-outline-secondary" href="${pdf}" target="_blank" rel="noopener">Abrir el informe (PDF)</a> <a href="${pdf}?descargar=1">Descargar</a></p>`;
+    h += `<p class="linea">${inf.con_ia ? `Escrito por ${esc(inf.proveedor_nombre || inf.modelo)}` : "Armado por el programa"} el ${aLocal(inf.generado_utc).texto}.${inf.nota_proveedor ? " " + esc(inf.nota_proveedor) : ""}` +
+         (inf.cifras_no_verificadas?.length ? ` Cita ${inf.cifras_no_verificadas.length} cifra${inf.cifras_no_verificadas.length > 1 ? "s" : ""} sin verificar (detalle en el PDF).` : "") + " También va en el zip de resultados.</p>";
   }
   return h + "</div>";
 }
@@ -715,9 +711,15 @@ async function generarInforme(id) {
   const c = S.corridas.find(x => x.id === id);
   if (!c || c.generandoInforme) return;
   c.generandoInforme = true; c.errorInforme = ""; pintarTarjetas();
-  try { c.informe = await pedir(`/api/corridas/${encodeURIComponent(id)}/informe`, S.proveedorInforme ? {proveedor: S.proveedorInforme} : {}); }
+  let listo = false;
+  try { c.informe = await pedir(`/api/corridas/${encodeURIComponent(id)}/informe`, S.proveedorInforme ? {proveedor: S.proveedorInforme} : {}); listo = !c.informe.conservado; }
   catch (e) { c.errorInforme = e.message; }
   c.generandoInforme = false; pintarTarjetas();
+  if (listo) {                                       // el informe es un PDF: se descarga apenas está
+    const a = document.createElement("a");
+    a.href = `/api/corridas/${encodeURIComponent(id)}/informe.pdf?descargar=1`; a.download = `informe_${id}.pdf`;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
 }
 
 function pintarComparacion() {

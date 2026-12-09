@@ -1,7 +1,8 @@
 """Proveedores del modelo de lenguaje: una llamada por HTTP, sin bibliotecas nuevas (usa `requests`).
 
     gemini   Gemini Flash, por la API de Google (predeterminado)
-    gemma    Gemma, el modelo abierto de Google, por la misma API y con la misma clave
+    gemma    Gemma, el modelo abierto de Google, por la misma API y con la misma clave; es además el respaldo
+             automático de Gemini Flash cuando ese servicio está saturado (`RESPALDO`)
     groq     modelos abiertos servidos por Groq (API con el formato de OpenAI)
 
 Las claves se leen de variables de entorno (`GEMINI_API_KEY`, `GROQ_API_KEY`) o, si no están, del archivo local
@@ -14,11 +15,14 @@ Nombres de modelos revisados en la documentación de cada proveedor el 2026-12-0
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARCHIVO_CLAVES = REPO / "config" / "asistente.env"
 ESPERA_S = 90.0
+SATURADO = (500, 502, 503, 504)           # el servicio está saturado o caído un momento: se reintenta
+PAUSAS_S = (3.0, 8.0)                     # esperas antes del segundo y del tercer intento
 URL_GOOGLE = "https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
 URL_GROQ = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -31,10 +35,26 @@ PROVEEDORES = {
              "variable_modelo": "ASISTENTE_MODELO_GROQ"},
 }
 PREDETERMINADO = "gemini"
+RESPALDO = {"gemini": "gemma"}            # si el primero está saturado, se prueba el segundo (misma clave) antes de la plantilla
 
 
 class ErrorLLM(Exception):
-    """La llamada no dio un texto utilizable. El mensaje es para mostrar en pantalla: no lleva la clave."""
+    """La llamada no dio un texto utilizable. El mensaje es para mostrar en pantalla: no lleva la clave. `saturado` dice
+    que el servicio estaba saturado (y no que el pedido o la clave estén mal): ahí vale probar con el proveedor de respaldo."""
+
+    def __init__(self, mensaje: str, saturado: bool = False):
+        super().__init__(mensaje)
+        self.saturado = saturado
+
+
+def _enviar(url: str, encabezados: dict, cuerpo: dict, espera_s: float):
+    """El pedido, con hasta dos reintentos si el servicio contesta que está saturado (HTTP 5xx)."""
+    import requests
+    for pausa in (*PAUSAS_S, None):
+        r = requests.post(url, timeout=espera_s, headers=encabezados, json=cuerpo)
+        if r.status_code not in SATURADO or pausa is None:
+            return r
+        time.sleep(pausa)
 
 
 def _del_archivo() -> dict[str, str]:
@@ -79,18 +99,19 @@ def _motivo_http(r) -> str:
         detalle = ""
     comunes = {400: "pedido rechazado", 401: "clave inválida", 403: "clave sin permiso", 404: "modelo no encontrado",
                429: "se agotó la cuota o hay demasiados pedidos"}
+    if r.status_code in SATURADO:
+        return (f"el servicio está saturado en este momento (HTTP {r.status_code}, {len(PAUSAS_S) + 1} intentos). No es un "
+                "problema de la clave: probá de nuevo en unos minutos o elegí otro modelo de la lista")
     return f"{comunes.get(r.status_code, 'error del servicio')} (HTTP {r.status_code})" + (f": {str(detalle)[:200]}" if detalle else "")
 
 
 def _google(modelo_: str, clave: str, sistema: str, usuario: str, espera_s: float) -> str:
-    import requests
-    r = requests.post(URL_GOOGLE.format(modelo=modelo_), timeout=espera_s,
-                      headers={"x-goog-api-key": clave, "Content-Type": "application/json"},
-                      json={"systemInstruction": {"parts": [{"text": sistema}]},
-                            "contents": [{"role": "user", "parts": [{"text": usuario}]}],
-                            "generationConfig": {"temperature": 0.2}})
+    r = _enviar(URL_GOOGLE.format(modelo=modelo_), {"x-goog-api-key": clave, "Content-Type": "application/json"},
+                {"systemInstruction": {"parts": [{"text": sistema}]},
+                 "contents": [{"role": "user", "parts": [{"text": usuario}]}],
+                 "generationConfig": {"temperature": 0.2}}, espera_s)
     if r.status_code != 200:
-        raise ErrorLLM(_motivo_http(r))
+        raise ErrorLLM(_motivo_http(r), saturado=r.status_code in SATURADO)
     try:
         partes = r.json()["candidates"][0]["content"]["parts"]
     except (ValueError, KeyError, IndexError, TypeError):
@@ -99,13 +120,11 @@ def _google(modelo_: str, clave: str, sistema: str, usuario: str, espera_s: floa
 
 
 def _groq(modelo_: str, clave: str, sistema: str, usuario: str, espera_s: float) -> str:
-    import requests
-    r = requests.post(URL_GROQ, timeout=espera_s,
-                      headers={"Authorization": f"Bearer {clave}", "Content-Type": "application/json"},
-                      json={"model": modelo_, "temperature": 0.2, "response_format": {"type": "json_object"},
-                            "messages": [{"role": "system", "content": sistema}, {"role": "user", "content": usuario}]})
+    r = _enviar(URL_GROQ, {"Authorization": f"Bearer {clave}", "Content-Type": "application/json"},
+                {"model": modelo_, "temperature": 0.2, "response_format": {"type": "json_object"},
+                 "messages": [{"role": "system", "content": sistema}, {"role": "user", "content": usuario}]}, espera_s)
     if r.status_code != 200:
-        raise ErrorLLM(_motivo_http(r))
+        raise ErrorLLM(_motivo_http(r), saturado=r.status_code in SATURADO)
     try:
         return r.json()["choices"][0]["message"]["content"] or ""
     except (ValueError, KeyError, IndexError, TypeError):
