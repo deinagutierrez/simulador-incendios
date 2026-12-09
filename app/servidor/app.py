@@ -29,6 +29,12 @@
                                                   los archivos para la corrida offline (intervenciones_v31/,
                                                   cortafuegos_aplicados.geojson, modificador_aplicado.tif,
                                                   meteo_editada.csv; D-E3-31)
+    GET  /api/asistente                           proveedores del informe con IA (id, nombre, modelo, si tiene clave) y el
+                                                  predeterminado; nunca devuelve las claves
+    POST /api/corridas/<id>/informe               {proveedor?}: genera el informe de la corrida terminada con una llamada
+                                                  al modelo de lenguaje (o con la plantilla sin IA si no se puede) y lo
+                                                  guarda en informe.json; 409 si la corrida sigue en marcha o no simuló nada
+    GET  /api/corridas/<id>/informe               el informe guardado; 404 si todavía no se generó
     GET  /api/comparacion?a=<id>&b=<id>&hora=N    coincidencia entre dos huellas (superficies, envolvente, IoU)
     GET  /api/capas?evento=<id>                   capas de fondo disponibles, con su leyenda
     GET  /api/capas/<capa>.png?evento=<id>        capa ráster lista para superponer en un mapa web
@@ -107,9 +113,19 @@ from datos import evento_rt as d_evento_rt
 from datos import indices as d_indices
 from datos import meteo as d_meteo
 
+# app/asistente: informe de la corrida con un modelo de lenguaje (opcional; no carga ningún motor)
+from asistente import informe as a_informe
+from asistente import llm as a_llm
+from asistente import resumen as a_resumen
+
 WEB = Path(__file__).resolve().parents[1] / "web"
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 NOMBRES_LOCALES = {"127.0.0.1", "localhost"}
+
+
+class PedidoInforme(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proveedor: str | None = Field(default=None, max_length=40)
 
 
 class Punto(BaseModel):
@@ -453,8 +469,9 @@ def _pedido_ajeno(request: Request) -> str | None:
 
 
 def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = False, carpeta_trabajos: Path | None = None,
-              guion_datos: Path | None = None) -> FastAPI:
-    """`carpeta_trabajos` y `guion_datos` (el programa de los trabajos de datos) se cambian en las pruebas."""
+              guion_datos: Path | None = None, pedir_llm=None) -> FastAPI:
+    """`carpeta_trabajos` y `guion_datos` (el programa de los trabajos de datos) se cambian en las pruebas, y también
+    `pedir_llm` (la llamada al modelo de lenguaje del informe: `pedir_llm(proveedor, sistema, usuario) -> texto`)."""
     gestor = Gestor(carpeta_corridas, permitir_simulado=permitir_simulado)
     metricas = historicos.Metricas(gestor)
     metricas.arrancar()
@@ -551,6 +568,7 @@ def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = Fa
         d = c.detalle()
         if c.listo:
             d["huella"] = {"limites": huella.limites(c.listo["grilla"]), "url": f"/api/corridas/{id_}/quemado.png"}
+        d["tiene_informe"] = (c.carpeta / a_informe.ARCHIVO).is_file()
         return d
 
     def _cortafuegos_geojson(c) -> dict:
@@ -677,7 +695,7 @@ def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = Fa
         memoria = io.BytesIO()
         with zipfile.ZipFile(memoria, "w", zipfile.ZIP_DEFLATED) as z:
             for nombre in ("corrida.json", "estado.json", "eventos.jsonl", "bitacora.jsonl", "escenario_base.yaml",
-                           historicos.ARCHIVO) + ARCHIVOS_OFFLINE + ARCHIVOS_COMBATE:
+                           historicos.ARCHIVO, a_informe.ARCHIVO) + ARCHIVOS_OFFLINE + ARCHIVOS_COMBATE:
                 if (c.carpeta / nombre).is_file():
                     z.write(c.carpeta / nombre, f"{id_}/{nombre}")
             for sub in ("salida", viento.CARPETA) + CARPETAS_OFFLINE:
@@ -698,6 +716,52 @@ def crear_app(carpeta_corridas: Path | None = None, permitir_simulado: bool = Fa
                 z.writestr(f"{id_}/descargas.geojson", json.dumps(descargas, ensure_ascii=False))
         return Response(memoria.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="{id_}.zip"'})
+
+    # ------------------------------------------------------------------ informe con IA (app/asistente)
+    informes_en_curso: set[str] = set()
+
+    @app.get("/api/asistente")
+    def asistente():
+        return {"proveedores": a_llm.disponibles(), "predeterminado": a_llm.predeterminado(),
+                "aviso": "El informe con IA envía a un servicio externo el resumen de la corrida (cifras por hora, "
+                         "meteorología y exposición de viviendas, red eléctrica y caminos). Sin clave o sin internet se "
+                         "arma un informe plantilla, sin IA."}
+
+    @app.get("/api/corridas/{id_}/informe")
+    def informe_guardado(id_: str):
+        c = gestor.obtener(id_)
+        try:
+            return JSONResponse(json.loads((c.carpeta / a_informe.ARCHIVO).read_text(encoding="utf-8")),
+                                headers={"Cache-Control": "no-store"})
+        except (OSError, json.JSONDecodeError):
+            raise HTTPException(404, "esta corrida todavía no tiene informe")
+
+    @app.post("/api/corridas/{id_}/informe")
+    def generar_informe(id_: str, pedido: PedidoInforme | None = None):
+        """Una sola llamada al modelo de lenguaje, con la corrida ya terminada. Siempre devuelve un informe: si el modelo
+        no está disponible, el de la plantilla, con el motivo."""
+        c = gestor.obtener(id_)
+        if c.estado not in FINALES:
+            raise HTTPException(409, "la corrida todavía está en marcha; el informe se genera cuando termina")
+        proveedor = (pedido.proveedor if pedido else None) or a_llm.predeterminado()
+        if proveedor not in a_llm.PROVEEDORES:
+            raise HTTPException(422, f"proveedor desconocido: {proveedor}")
+        with c.candado:
+            eventos = list(c.eventos)
+        corrida = c.corrida_json()
+        resumen = a_resumen.armar(c.motor, c.estado, eventos, corrida, c.bitacora(corrida)[0], c.pedido)
+        if not resumen.get("horas"):
+            raise HTTPException(409, "la corrida no llegó a simular ninguna hora: no hay de qué informar")
+        if id_ in informes_en_curso:
+            raise HTTPException(409, "ya se está generando el informe de esta corrida")
+        informes_en_curso.add(id_)
+        try:
+            informe = a_informe.generar(resumen, proveedor, pedir_llm)
+            informe["corrida"] = id_
+            escribir_json(c.carpeta / a_informe.ARCHIVO, informe)
+        finally:
+            informes_en_curso.discard(id_)
+        return informe
 
     @app.get("/api/comparacion")
     def comparacion(a: str, b: str, hora: float | None = None):
