@@ -95,6 +95,7 @@ function prepararPanel() {
 // ---------------------------------------------------------------- arranque
 async function arrancar() {
   S.estado = await pedir("/api/estado");
+  pedir("/api/asistente").then(a => { S.asistente = a; S.proveedorInforme = a.predeterminado; pintarTarjetas(); }).catch(() => {});
   $("version").textContent = `Programa ${S.estado.programa.version} · motores congelados ${String(S.estado.congelado_sha256).slice(0, 8)}…`;
   // El motor simulado (de prueba) no se ofrece en la pantalla, aunque el servidor lo tenga habilitado (--con-simulado).
   $("motor").innerHTML = S.estado.motores.filter(m => m.id !== "simulado")
@@ -133,7 +134,9 @@ async function arrancar() {
     abrirAnterior($("anteriores").value);
   };
   $("tarjetas").addEventListener("click", e => { const b = e.target.closest("[data-reproducir]"); if (b) reproducirCorrida(b.dataset.reproducir, b); });
+  $("tarjetas").addEventListener("click", e => { const b = e.target.closest("[data-informe]"); if (b) generarInforme(b.dataset.informe); });
   $("tarjetas").addEventListener("change", e => {
+    if (e.target.matches("[data-proveedor]")) { S.proveedorInforme = e.target.value; return pintarTarjetas(); }
     const caja = e.target.closest("[data-ver]");
     const c = caja && S.corridas.find(x => x.id === caja.dataset.ver);
     if (c) { c.visible = caja.checked; mostrarCorrida(c); }
@@ -491,6 +494,7 @@ function escuchar(c) {
 
 async function alTerminar(c) {
   try { c.detalle = await pedir(`/api/corridas/${c.id}`); tomarBitacora(c, c.detalle); } catch (e) { /* queda sin detalle */ }
+  if (c.detalle?.tiene_informe) pedir(`/api/corridas/${c.id}/informe`).then(i => { c.informe = i; pintarTarjetas(); }).catch(() => {});   // el ya guardado, si hay
   refrescarCortafuegos(c); refrescarDescargas(c);
   const usada = c.detalle?.resultados?.ignicion?.usada || [];
   for (const u of usada) if (u.desplazada_m) {
@@ -673,9 +677,49 @@ function pintarTarjetas() {
       if (c.estado !== "error") h += `<p class="linea"><a href="/api/corridas/${c.id}/exportar">Descargar resultados (zip)</a></p>`;
       if (["terminada", "detenida"].includes(c.estado) && c.bitacora.length && S.estado.motores.some(m => m.id === c.motor))
         h += `<div class="mt-2"><button class="btn btn-sm btn-outline-secondary" data-reproducir="${esc(c.id)}" title="Corre de nuevo la misma configuración aplicando la bitácora, y compara las dos">Reproducir</button></div>`;
+      h += htmlInforme(c);
     }
     return h + "</div>";
   }).join("");
+}
+
+// ---------------------------------------------------------------- informe con IA (app/asistente): una llamada, al terminar.
+// El informe no se muestra en la pantalla: es un PDF que se descarga al generarlo y se puede volver a abrir desde la tarjeta.
+function htmlInforme(c) {
+  if (!c.horas.length) return "";
+  const a = S.asistente, prov = a?.proveedores || [], elegido = prov.find(p => p.id === S.proveedorInforme);
+  let h = '<div class="informe-ia">';
+  h += `<div class="controles"><button class="btn btn-sm btn-primary" data-informe="${esc(c.id)}"${c.generandoInforme ? " disabled" : ""} title="Pide a un modelo de lenguaje que interprete las cifras de esta simulación. Usa un servicio externo.">${c.generandoInforme ? "Generando el informe…" : c.informe ? "Generar de nuevo" : "Generar informe"}</button>`;
+  if (prov.length) h += `<select class="form-select form-select-sm" data-proveedor aria-label="Modelo de lenguaje"${c.generandoInforme ? " disabled" : ""}>${prov.map(p => `<option value="${esc(p.id)}"${p.id === S.proveedorInforme ? " selected" : ""}>${esc(p.nombre)}</option>`).join("")}</select>`;
+  h += "</div>";
+  if (elegido && !elegido.con_clave) h += `<p class="linea">Falta la clave ${esc(elegido.variable_clave)}: el informe saldrá de la plantilla, sin IA.</p>`;
+  else if (!c.informe && !c.generandoInforme) h += `<p class="linea">Envía las cifras de la simulación a un servicio externo${elegido ? ` (${esc(elegido.modelo)})` : ""}.</p>`;
+  if (c.errorInforme) h += `<div class="alert alert-danger aviso">${esc(c.errorInforme)}</div>`;
+  const inf = c.informe;
+  if (inf) {
+    const pdf = `/api/corridas/${encodeURIComponent(c.id)}/informe.pdf`;
+    if (inf.conservado) h += `<div class="alert alert-warning aviso"><b>No se pudo generar de nuevo; queda el informe anterior.</b>${esc(inf.motivo_sin_ia || "")}</div>`;
+    if (!inf.con_ia) h += `<div class="alert alert-warning aviso"><b>Informe plantilla, sin IA.</b>${esc(inf.motivo_sin_ia || "No se pudo usar el modelo de lenguaje.")}</div>`;
+    h += `<p class="linea listo"><a class="btn btn-sm btn-outline-secondary" href="${pdf}" target="_blank" rel="noopener">Abrir el informe (PDF)</a> <a href="${pdf}?descargar=1">Descargar</a></p>`;
+    h += `<p class="linea">${inf.con_ia ? `Escrito por ${esc(inf.proveedor_nombre || inf.modelo)}` : "Armado por el programa"} el ${aLocal(inf.generado_utc).texto}.${inf.nota_proveedor ? " " + esc(inf.nota_proveedor) : ""}` +
+         (inf.cifras_no_verificadas?.length ? ` Cita ${inf.cifras_no_verificadas.length} cifra${inf.cifras_no_verificadas.length > 1 ? "s" : ""} sin verificar (detalle en el PDF).` : "") + " También va en el zip de resultados.</p>";
+  }
+  return h + "</div>";
+}
+
+async function generarInforme(id) {
+  const c = S.corridas.find(x => x.id === id);
+  if (!c || c.generandoInforme) return;
+  c.generandoInforme = true; c.errorInforme = ""; pintarTarjetas();
+  let listo = false;
+  try { c.informe = await pedir(`/api/corridas/${encodeURIComponent(id)}/informe`, S.proveedorInforme ? {proveedor: S.proveedorInforme} : {}); listo = !c.informe.conservado; }
+  catch (e) { c.errorInforme = e.message; }
+  c.generandoInforme = false; pintarTarjetas();
+  if (listo) {                                       // el informe es un PDF: se descarga apenas está
+    const a = document.createElement("a");
+    a.href = `/api/corridas/${encodeURIComponent(id)}/informe.pdf?descargar=1`; a.download = `informe_${id}.pdf`;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
 }
 
 function pintarComparacion() {
