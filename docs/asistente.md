@@ -19,8 +19,9 @@ Es **opcional**. Sin clave, sin internet o si el servicio falla, sale un informe
 | Gemma | `gemma-4-31b-it` | `GEMINI_API_KEY` (la misma) | `ASISTENTE_MODELO_GEMMA` |
 | Groq | `openai/gpt-oss-120b` | `GROQ_API_KEY` | `ASISTENTE_MODELO_GROQ` |
 
-Si Gemini Flash está saturado (pasa seguido en el plan gratuito), el programa reintenta y, si sigue igual, **pasa solo a
-Gemma**, que usa la misma clave; el informe aclara qué modelo lo escribió. Recién si también falla Gemma sale la plantilla.
+Si el modelo elegido falla (saturado, demorado, sin cuota, sin clave), el programa **pasa solo a los otros dos**: de Gemini
+Flash a Gemma y después a Groq. El informe aclara qué modelo lo escribió. Recién si no responde ninguno de los tres sale la
+plantilla sin IA. Para que la cadena tenga los tres hay que cargar las dos claves (`GEMINI_API_KEY` y `GROQ_API_KEY`).
 
 El proveedor se elige en la lista que está junto al botón. El predeterminado se cambia con `ASISTENTE_PROVEEDOR`
 (`gemini`, `gemma` o `groq`). Los nombres de los modelos se revisaron el 2026-12-09; los proveedores los retiran cada tanto,

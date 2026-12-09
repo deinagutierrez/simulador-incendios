@@ -141,33 +141,39 @@ def test_gemini_saturado_pasa_a_gemma():
 
     i = informe.generar(resumen_de_ejemplo(), "gemini", pedir)
     assert pedidos == ["gemini", "gemma"] and i["con_ia"] and i["proveedor"] == "gemma" and i["proveedor_pedido"] == "gemini"
-    assert i["modelo"] == llm.modelo("gemma") and "saturado" in i["nota_proveedor"] and "Gemma" in i["nota_proveedor"]
+    assert i["modelo"] == llm.modelo("gemma") and "Gemini Flash" in i["nota_proveedor"] and "Gemma" in i["nota_proveedor"]
     from asistente import pdf
     assert pdf.construir(i)[:5] == b"%PDF-"
 
 
-def test_respaldo_solo_por_saturacion_y_si_falla_sale_la_plantilla():
+def test_fallan_gemini_y_gemma_y_escribe_groq():
     pedidos = []
 
-    def clave_mala(proveedor, *_):
+    def pedir(proveedor, *_):
         pedidos.append(proveedor)
-        raise llm.ErrorLLM("clave inválida (HTTP 401)")
+        if proveedor == "gemini":
+            raise llm.ErrorLLM("clave inválida (HTTP 401)")
+        if proveedor == "gemma":
+            return "esto no es JSON"                          # una respuesta inservible también pasa al siguiente
+        return json.dumps(BUENA)
 
-    i = informe.generar(resumen_de_ejemplo(), "gemini", clave_mala)
-    assert pedidos == ["gemini"] and not i["con_ia"]                       # una clave mala no se arregla con el respaldo
+    i = informe.generar(resumen_de_ejemplo(), "gemini", pedir)
+    assert pedidos == ["gemini", "gemma", "groq"] and i["con_ia"] and i["proveedor"] == "groq" and i["proveedor_pedido"] == "gemini"
+    assert "Gemini Flash" in i["nota_proveedor"] and "Gemma" in i["nota_proveedor"] and "Groq" in i["nota_proveedor"]
 
-    def todo_saturado(proveedor, *_):
+
+@pytest.mark.parametrize("elegido, orden", [("gemini", ["gemini", "gemma", "groq"]), ("gemma", ["gemma", "groq", "gemini"]),
+                                            ("groq", ["groq", "gemini", "gemma"])])
+def test_si_fallan_los_tres_sale_la_plantilla(elegido, orden):
+    pedidos = []
+
+    def todo_caido(proveedor, *_):
         pedidos.append(proveedor)
-        raise llm.ErrorLLM(f"{proveedor} saturado", saturado=True)
+        raise llm.ErrorLLM(f"{proveedor} caído", saturado=True)
 
-    pedidos.clear()
-    i = informe.generar(resumen_de_ejemplo(), "gemini", todo_saturado)
-    assert pedidos == ["gemini", "gemma"] and not i["con_ia"]
-    assert "gemini saturado" in i["motivo_sin_ia"] and "También falló el respaldo" in i["motivo_sin_ia"]
-
-    pedidos.clear()
-    informe.generar(resumen_de_ejemplo(), "groq", todo_saturado)           # Groq no tiene respaldo
-    assert pedidos == ["groq"]
+    i = informe.generar(resumen_de_ejemplo(), elegido, todo_caido)
+    assert pedidos == orden and not i["con_ia"] and i["proveedor_pedido"] == elegido
+    assert i["motivo_sin_ia"].startswith("No respondió ningún modelo.") and all(f"{p} caído" in i["motivo_sin_ia"] for p in orden)
 
 
 def test_sin_clave_no_hay_llamada(monkeypatch, tmp_path):
@@ -220,6 +226,19 @@ def test_saturado_tres_veces_da_un_motivo_claro(monkeypatch):
     with pytest.raises(llm.ErrorLLM, match="saturado.*No es un problema de la clave"):
         llm.pedir("gemini", "s", "u")
     assert len(hechos) == 3
+
+
+def test_una_demora_cuenta_como_saturacion(monkeypatch):
+    import requests
+
+    def demorado(url, **k):
+        raise requests.Timeout()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "clave-de-prueba")
+    monkeypatch.setattr(requests, "post", demorado)
+    with pytest.raises(llm.ErrorLLM, match="Gemini Flash.*no contestó") as e:
+        llm.pedir("gemini", "s", "u", espera_s=1)
+    assert e.value.saturado                                   # así el informe prueba con Gemma antes de la plantilla
 
 
 def test_clave_invalida_no_se_reintenta(monkeypatch):
@@ -288,6 +307,8 @@ RESPUESTAS: list = []
 @pytest.fixture(scope="module")
 def servidor(tmp_path_factory):
     def pedir_llm(proveedor, sistema, usuario):
+        if not RESPUESTAS:                                   # los proveedores de respaldo, sin respuesta preparada
+            raise llm.ErrorLLM("sin servicio")
         r = RESPUESTAS.pop(0)
         if isinstance(r, Exception):
             raise r
@@ -335,18 +356,19 @@ def test_servidor_informe_de_punta_a_punta(servidor):
 
     RESPUESTAS[:] = [llm.ErrorLLM("se agotó la cuota")]   # generar de nuevo sin servicio: se conserva el informe con IA
     codigo, i = servidor.pedir(f"/api/corridas/{id_}/informe", {})
-    assert codigo == 200 and i["con_ia"] and i["conservado"] and i["motivo_sin_ia"] == "se agotó la cuota"
+    assert codigo == 200 and i["con_ia"] and i["conservado"] and "se agotó la cuota" in i["motivo_sin_ia"]
     assert servidor.pedir(f"/api/corridas/{id_}/informe")[1] == guardado
 
 
 def test_servidor_sin_servicio_sale_la_plantilla(servidor):
     id_ = servidor.simulada(horas=3, s_por_hora=0.02)
     servidor.esperar_fin(id_)
-    RESPUESTAS[:] = [llm.ErrorLLM("no se pudo conectar"), llm.ErrorLLM("sigue sin conexión")]
+    RESPUESTAS[:] = [llm.ErrorLLM("no se pudo conectar")]
     codigo, i = servidor.pedir(f"/api/corridas/{id_}/informe", {})
-    assert codigo == 200 and not i["con_ia"] and i["motivo_sin_ia"] == "no se pudo conectar" and "conservado" not in i
+    assert codigo == 200 and not i["con_ia"] and "no se pudo conectar" in i["motivo_sin_ia"] and "conservado" not in i
+    RESPUESTAS[:] = [llm.ErrorLLM("sigue sin conexión")]
     codigo, i = servidor.pedir(f"/api/corridas/{id_}/informe", {})          # una plantilla sí se reemplaza por otra
-    assert codigo == 200 and i["motivo_sin_ia"] == "sigue sin conexión"
+    assert codigo == 200 and "sigue sin conexión" in i["motivo_sin_ia"]
     assert servidor.pedir(f"/api/corridas/{id_}/informe.pdf")[1][:5] == b"%PDF-"
 
 

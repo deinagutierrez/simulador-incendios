@@ -1,9 +1,10 @@
 """Proveedores del modelo de lenguaje: una llamada por HTTP, sin bibliotecas nuevas (usa `requests`).
 
     gemini   Gemini Flash, por la API de Google (predeterminado)
-    gemma    Gemma, el modelo abierto de Google, por la misma API y con la misma clave; es además el respaldo
-             automático de Gemini Flash cuando ese servicio está saturado (`RESPALDO`)
+    gemma    Gemma, el modelo abierto de Google, por la misma API y con la misma clave
     groq     modelos abiertos servidos por Groq (API con el formato de OpenAI)
+
+Si el elegido falla, el informe prueba con los otros dos (`RESPALDO`: Gemini Flash → Gemma → Groq).
 
 Las claves se leen de variables de entorno (`GEMINI_API_KEY`, `GROQ_API_KEY`) o, si no están, del archivo local
 `config/asistente.env` (líneas `NOMBRE=valor`; no se versiona). Nunca van en el repositorio ni se devuelven a la pantalla.
@@ -35,12 +36,13 @@ PROVEEDORES = {
              "variable_modelo": "ASISTENTE_MODELO_GROQ"},
 }
 PREDETERMINADO = "gemini"
-RESPALDO = {"gemini": "gemma"}            # si el primero está saturado, se prueba el segundo (misma clave) antes de la plantilla
+# Si el proveedor elegido falla, se prueban los otros dos, en este orden, antes de caer a la plantilla sin IA.
+RESPALDO = {"gemini": ("gemma", "groq"), "gemma": ("groq", "gemini"), "groq": ("gemini", "gemma")}
 
 
 class ErrorLLM(Exception):
     """La llamada no dio un texto utilizable. El mensaje es para mostrar en pantalla: no lleva la clave. `saturado` dice
-    que el servicio estaba saturado (y no que el pedido o la clave estén mal): ahí vale probar con el proveedor de respaldo."""
+    que el servicio estaba saturado o demorado (y no que el pedido o la clave estén mal)."""
 
     def __init__(self, mensaje: str, saturado: bool = False):
         super().__init__(mensaje)
@@ -146,7 +148,8 @@ def pedir(proveedor: str, sistema: str, usuario: str, espera_s: float = ESPERA_S
     try:
         texto = (_groq if proveedor == "groq" else _google)(modelo(proveedor), clave, sistema, usuario, espera_s)
     except requests.Timeout:
-        raise ErrorLLM(f"el servicio no contestó en {espera_s:.0f} s")
+        # una demora así es saturación del servicio, no un problema del pedido
+        raise ErrorLLM(f"{p['nombre']} no contestó en {espera_s:.0f} s", saturado=True)
     except requests.RequestException as e:
         raise ErrorLLM(f"no se pudo conectar con el servicio ({type(e).__name__}); ¿hay internet?")
     if not texto.strip():

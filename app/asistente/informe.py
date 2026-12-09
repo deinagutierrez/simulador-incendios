@@ -3,8 +3,8 @@
 `generar(resumen, proveedor)` devuelve siempre un informe: si el modelo no está disponible o contesta algo que no se puede
 usar, sale el de la plantilla (armado por código con el mismo resumen) y se anota el motivo. Las cifras que cita el modelo se
 comparan con las del resumen; las que no aparecen ahí se listan en `cifras_no_verificadas` para que la pantalla las avise.
-Si el proveedor elegido está saturado y tiene respaldo (`llm.RESPALDO`: Gemini Flash → Gemma), se prueba el respaldo antes
-de caer a la plantilla, y el informe lo dice en `nota_proveedor`.
+Si el proveedor elegido falla (saturado, sin clave, sin cuota o con una respuesta inservible), se prueban los otros dos en el
+orden de `llm.RESPALDO` (Gemini Flash → Gemma → Groq) antes de caer a la plantilla, y el informe lo dice en `nota_proveedor`.
 """
 from __future__ import annotations
 
@@ -198,26 +198,24 @@ def generar(resumen: dict, proveedor: str | None = None, pedir=None) -> dict:
               # lo que el PDF muestra de la corrida: la ficha y la serie de superficie del gráfico
               "datos": {k: resumen.get(k) for k in ("motor", "evento", "t_inicio_utc", "horas_simuladas", "superficie_final_ha")}
                        | {"serie": [[f["h"], f.get("ha")] for f in resumen.get("horas") or []]}}
-    pedido, nota = proveedor, None
-    try:
+    pedido, cuerpo, fallas = proveedor, None, []
+    nombre_de = lambda p: llm.PROVEEDORES.get(p, {}).get("nombre", p)
+    # el elegido y, si falla, los otros dos: la plantilla sin IA queda para cuando no responde ninguno
+    for proveedor in (pedido, *llm.RESPALDO.get(pedido, ())):
         try:
             cuerpo = leer(pedir(proveedor, SISTEMA, mensaje(resumen)))
-        except llm.ErrorLLM as e:
-            respaldo = llm.RESPALDO.get(proveedor)
-            if not (e.saturado and respaldo):
-                raise
-            # el servicio elegido está saturado: una oportunidad con el de respaldo antes de caer a la plantilla
-            try:
-                cuerpo = leer(pedir(respaldo, SISTEMA, mensaje(resumen)))
-            except (llm.ErrorLLM, ValueError) as e2:
-                raise llm.ErrorLLM(f"{e}. También falló el respaldo ({llm.PROVEEDORES[respaldo]['nombre']}): {e2}")
-            proveedor = respaldo
-            nota = (f"{llm.PROVEEDORES[pedido]['nombre']} estaba saturado; lo escribió el modelo de respaldo, "
-                    f"{llm.PROVEEDORES[respaldo]['nombre']}.")
-    except (llm.ErrorLLM, ValueError) as e:
-        return salida | {"con_ia": False, "proveedor": None, "modelo": None, "motivo_sin_ia": str(e),
-                         "informe": plantilla(resumen), "cifras_no_verificadas": []}
-    nombre = llm.PROVEEDORES.get(proveedor, {}).get("nombre", proveedor)
-    return salida | {"con_ia": True, "proveedor_pedido": pedido, "nota_proveedor": nota, "proveedor": proveedor, "proveedor_nombre": nombre,
+            break
+        except (llm.ErrorLLM, ValueError) as e:
+            fallas.append((proveedor, str(e)))
+    if cuerpo is None:
+        motivo = fallas[0][1] if len(fallas) == 1 else "No respondió ningún modelo. " + " · ".join(f"{nombre_de(p)}: {m}" for p, m in fallas)
+        return salida | {"generado_utc": _ahora(), "con_ia": False, "proveedor": None, "proveedor_pedido": pedido,
+                         "modelo": None, "motivo_sin_ia": motivo, "informe": plantilla(resumen), "cifras_no_verificadas": []}
+    nota = None
+    if fallas:
+        nota = (f"No se pudo usar {' ni '.join(nombre_de(p) for p, _ in fallas)}; lo escribió el modelo de respaldo, "
+                f"{nombre_de(proveedor)}.")
+    nombre = nombre_de(proveedor)
+    return salida | {"generado_utc": _ahora(), "con_ia": True, "proveedor_pedido": pedido, "nota_proveedor": nota, "proveedor": proveedor, "proveedor_nombre": nombre,
                      "modelo": llm.modelo(proveedor) if proveedor in llm.PROVEEDORES else None, "motivo_sin_ia": None,
                      "informe": cuerpo, "cifras_no_verificadas": cifras_no_verificadas(cuerpo, resumen)}
