@@ -206,3 +206,10 @@ img.linea-combate { image-rendering: pixelated; image-rendering: crisp-edges; fi
 .h-pasadas { margin-top: .5rem; font-size: .8rem; }
 .h-notas { margin: .5rem 0 0; padding-left: 1rem; font-size: .75rem; color: var(--suave); }
 #h-resultados > h3 { margin-top: 1rem; font-size: .9rem; font-weight: 600; }
+
+/* informe con IA (app/asistente) */
+.informe-ia { margin: .625rem 0 0; padding: .5rem 0 0; border-top: 1px solid var(--borde); }
+.informe-ia .controles { display: flex; flex-wrap: wrap; gap: .375rem; align-items: center; }
+.informe-ia .controles .btn { flex: none; }
+.informe-ia .controles select { flex: 1 1 11rem; min-width: 0; font-size: .8rem; }
+.informe-ia .listo { display: flex; gap: .625rem; align-items: center; margin-top: .5rem; }
